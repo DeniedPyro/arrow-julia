@@ -41,10 +41,10 @@ struct BatchIterator
 end
 
 """
-    Arrow.Stream(io::IO; convert::Bool=true)
-    Arrow.Stream(file::String; convert::Bool=true)
-    Arrow.Stream(bytes::Vector{UInt8}, pos=1, len=nothing; convert::Bool=true)
-    Arrow.Stream(inputs::Vector; convert::Bool=true)
+    Arrow.Stream(io::IO; convert::Bool=true, select_columns=nothing)
+    Arrow.Stream(file::String; convert::Bool=true, select_columns=nothing)
+    Arrow.Stream(bytes::Vector{UInt8}, pos=1, len=nothing; convert::Bool=true, select_columns=nothing)
+    Arrow.Stream(inputs::Vector; convert::Bool=true, select_columns=nothing)
 
 Start reading an arrow formatted table, from:
  * `io`, bytes will be read all at once via `read(io)`
@@ -62,7 +62,14 @@ This allows iterating over extremely large "arrow tables" in chunks represented 
 
 Supports the `convert` keyword argument which controls whether certain arrow primitive types will be
 lazily converted to more friendly Julia defaults; by default, `convert=true`.
+
+The `select_columns` keyword argument can be a vector of column names (as `String` or `Symbol`) to only
+read a subset of columns from the arrow data. This can significantly reduce memory usage and parse
+time when only a few columns are needed from a wide table.
 """
+_normalizefc(fc::Nothing) = nothing
+_normalizefc(fc::AbstractVector) = String[String(x) for x in fc]
+
 mutable struct Stream
     inputs::Vector{ArrowBlob}
     inputindex::Int
@@ -74,9 +81,14 @@ mutable struct Stream
     dictencoded::Dict{Int64,Meta.Field} # dictionary id => field
     convert::Bool
     compression::Ref{Union{Symbol,Nothing}}
+    select_columns::Union{Nothing,Vector{String}}
 end
 
-function Stream(inputs::Vector{ArrowBlob}; convert::Bool=true)
+function Stream(
+    inputs::Vector{ArrowBlob};
+    convert::Bool=true,
+    select_columns=nothing,
+)
     inputindex = 1
     batchiterator = nothing
     names = Symbol[]
@@ -96,6 +108,7 @@ function Stream(inputs::Vector{ArrowBlob}; convert::Bool=true)
         dictencoded,
         convert,
         compression,
+        _normalizefc(select_columns),
     )
 end
 
@@ -187,6 +200,7 @@ function Base.iterate(x::Stream, (pos, id)=(1, 0))
                 # assert endianness?
                 # store custom_metadata?
                 for (i, field) in enumerate(x.schema.fields)
+                    isnothing(x.select_columns) || field.name in x.select_columns || continue
                     push!(x.names, Symbol(field.name))
                     push!(
                         x.types,
@@ -260,7 +274,7 @@ function Base.iterate(x::Stream, (pos, id)=(1, 0))
             if header.compression !== nothing
                 compression = header.compression
             end
-            for vec in VectorIterator(x.schema, batch, x.dictencodings, x.convert)
+            for vec in vectoriterator(x.schema, batch, x.dictencodings, x.convert; x.select_columns)
                 push!(columns, vec)
             end
             break
@@ -282,6 +296,7 @@ function Base.iterate(x::Stream, (pos, id)=(1, 0))
     lookup = Dict{Symbol,AbstractVector}()
     types = Type[]
     for (nm, col) in zip(x.names, columns)
+        isnothing(x.select_columns) || String(nm) in x.select_columns || continue
         lookup[nm] = col
         push!(types, eltype(col))
     end
@@ -289,10 +304,10 @@ function Base.iterate(x::Stream, (pos, id)=(1, 0))
 end
 
 """
-    Arrow.Table(io::IO; convert::Bool=true)
-    Arrow.Table(file::String; convert::Bool=true)
-    Arrow.Table(bytes::Vector{UInt8}, pos=1, len=nothing; convert::Bool=true)
-    Arrow.Table(inputs::Vector; convert::Bool=true)
+    Arrow.Table(io::IO; convert::Bool=true, select_columns=nothing)
+    Arrow.Table(file::String; convert::Bool=true, select_columns=nothing)
+    Arrow.Table(bytes::Vector{UInt8}, pos=1, len=nothing; convert::Bool=true, select_columns=nothing)
+    Arrow.Table(inputs::Vector; convert::Bool=true, select_columns=nothing)
 
 Read an arrow formatted table, from:
  * `io`, bytes will be read all at once via `read(io)`
@@ -311,6 +326,10 @@ sink function: e.g. `DataFrame(Arrow.Table(file))`, `SQLite.load!(db, "table", A
 
 Supports the `convert` keyword argument which controls whether certain arrow primitive types will be
 lazily converted to more friendly Julia defaults; by default, `convert=true`.
+
+The `select_columns` keyword argument can be a vector of column names (as `String` or `Symbol`) to only
+read a subset of columns from the arrow data. This can significantly reduce memory usage and parse
+time when only a few columns are needed from a wide table.
 """
 struct Table <: Tables.AbstractColumns
     names::Vector{Symbol}
@@ -465,7 +484,12 @@ Table(inputs::Vector; kw...) =
     Table([ArrowBlob(tobytes(x), 1, nothing) for x in inputs]; kw...)
 
 # will detect whether we're reading a Table from a file or stream
-function Table(blobs::Vector{ArrowBlob}; convert::Bool=true)
+function Table(
+    blobs::Vector{ArrowBlob};
+    convert::Bool=true,
+    select_columns=nothing,
+)
+    select_columns = _normalizefc(select_columns)
     t = Table()
     sch = nothing
     dictencodingslockable = Lockable(Dict{Int64,DictEncoding}()) # dictionary id => DictEncoding
@@ -487,6 +511,7 @@ function Table(blobs::Vector{ArrowBlob}; convert::Bool=true)
                 # store custom_metadata?
                 if sch === nothing
                     for (i, field) in enumerate(header.fields)
+                        isnothing(select_columns) || field.name in select_columns || continue
                         push!(names(t), Symbol(field.name))
                         # recursively find any dictionaries for any fields
                         getdictionaries!(dictencoded, field)
@@ -507,9 +532,10 @@ function Table(blobs::Vector{ArrowBlob}; convert::Bool=true)
                 @debug "parsing dictionary batch message: id = $id, compression = $(recordbatch.compression)"
                 @lock dictencodingslockable begin
                     dictencodings = dictencodingslockable[]
+                    field = dictencoded[id]
+                    isnothing(select_columns) || field.name in select_columns || continue
                     if haskey(dictencodings, id) && header.isDelta
                         # delta
-                        field = dictencoded[id]
                         values, _, _, _ = build(
                             field,
                             field.type,
@@ -539,7 +565,6 @@ function Table(blobs::Vector{ArrowBlob}; convert::Bool=true)
                         continue
                     end
                     # new dictencoding or replace
-                    field = dictencoded[id]
                     values, _, _, _ = build(
                         field,
                         field.type,
@@ -575,6 +600,7 @@ function Table(blobs::Vector{ArrowBlob}; convert::Bool=true)
                         batch,
                         dictencodingslockable,
                         convert,
+                        select_columns,
                     ),
                 )
                 rbi += 1
@@ -590,6 +616,7 @@ function Table(blobs::Vector{ArrowBlob}; convert::Bool=true)
     # no more multithreading, so no need to take the lock now
     if length(rb_cols) == 0 && !isnothing(sch)
         for field in sch.fields
+            isnothing(select_columns) || field.name in select_columns || continue
             T = juliaeltype(field, buildmetadata(field), convert)
             push!(columns(t), T[])
         end
@@ -608,6 +635,7 @@ function Table(blobs::Vector{ArrowBlob}; convert::Bool=true)
         end
     end
     for (nm, col) in zip(names(t), columns(t))
+        isnothing(select_columns) || String(nm) in select_columns || continue
         lu[nm] = col
         push!(ty, eltype(col))
     end
@@ -623,9 +651,12 @@ function collect_cols!(
     batch,
     dictencodingslockable,
     convert,
+    select_columns=nothing,
 )
     @wkspawn begin
-        cols = collect(VectorIterator(sch, batch, dictencodingslockable, convert))
+        cols = collect(
+            vectoriterator(sch, batch, dictencodingslockable, convert; select_columns),
+        )
         @lock rb_cols_lock begin
             if length(rb_cols) < rbi
                 resize!(rb_cols, rbi)
@@ -691,6 +722,13 @@ function Base.iterate(x::BatchIterator, (pos, id)=(x.startpos, 0))
     return Batch(msg, x.bytes, pos, id), (pos + msg.bodyLength, id + 1)
 end
 
+function vectoriterator(schema, batch, de, convert; select_columns=nothing)
+    (
+        isnothing(select_columns) ? VectorIterator(schema, batch, de, convert) :
+        FilteredVectorIterator(schema, batch, de, convert, select_columns)
+    )
+end
+
 struct VectorIterator
     schema::Meta.Schema
     batch::Batch # batch.msg.header MUST BE RecordBatch
@@ -726,6 +764,60 @@ function Base.iterate(
 end
 
 Base.length(x::VectorIterator) = length(x.schema.fields)
+
+struct FilteredVectorIterator
+    schema::Meta.Schema
+    batch::Batch
+    dictencodings::Lockable{Dict{Int64,DictEncoding}}
+    convert::Bool
+    select_columns::Vector{String}
+end
+
+Base.IteratorSize(::Type{FilteredVectorIterator}) = Base.SizeUnknown()
+
+function _nextstate(x::FilteredVectorIterator, state)
+    columnidx, nodeidx, bufferidx, varbufferidx = state
+    columnidx > length(x.schema.fields) && return
+    field = x.schema.fields[columnidx]
+    while !(field.name in x.select_columns)
+        nodeidx, bufferidx, varbufferidx = Arrow._step(
+            field,
+            nodeidx,
+            bufferidx,
+            varbufferidx,
+            x.batch.msg.header.variadicBufferCounts,
+        )
+        columnidx += 1
+        columnidx > length(x.schema.fields) && return
+        field = x.schema.fields[columnidx]
+    end
+    (columnidx, nodeidx, bufferidx, varbufferidx)
+end
+
+function Base.iterate(
+    x::FilteredVectorIterator,
+    state=(Int64(1), Int64(1), Int64(1), Int64(1)),
+)
+    state = _nextstate(x, state)
+    isnothing(state) && return
+    (columnidx, nodeidx, bufferidx, varbufferidx) = state
+    field = x.schema.fields[columnidx]
+    @debug "building top-level column: field = $(field), columnidx = $columnidx, nodeidx = $nodeidx, bufferidx = $bufferidx"
+    A, nodeidx, bufferidx, varbufferidx = build(
+        field,
+        x.batch,
+        x.batch.msg.header,
+        x.dictencodings,
+        nodeidx,
+        bufferidx,
+        varbufferidx,
+        x.convert,
+    )
+    @debug "built top-level column: A = $(typeof(A)), columnidx = $columnidx, nodeidx = $nodeidx, bufferidx = $bufferidx"
+    @debug A
+    columnidx += 1
+    return A, (columnidx, nodeidx, bufferidx, varbufferidx)
+end
 
 const ListTypes =
     Union{Meta.Utf8,Meta.LargeUtf8,Meta.Binary,Meta.LargeBinary,Meta.List,Meta.LargeList}
@@ -1153,3 +1245,138 @@ function build(
     bufferidx + 1,
     varbufferidx
 end
+
+# ──────────────────────────────────────────
+# _step functions: skip over field metadata positions without deserializing.
+# Used by FilteredVectorIterator to advance past non-requested columns.
+# ──────────────────────────────────────────
+
+function _step(field::Meta.Field, nodeidx, bufferidx, varbufferidx, variadicBufferCounts)
+    if field.dictionary !== nothing
+        return nodeidx + 1, bufferidx + 2, varbufferidx
+    else
+        return _step(field, field.type, nodeidx, bufferidx, varbufferidx, variadicBufferCounts)
+    end
+end
+
+_step(::Meta.Field, ::L, nodeidx, bufferidx, varbufferidx, variadicBufferCounts) where {L} =
+    nodeidx + 1, bufferidx + 2, varbufferidx
+
+_step(::Meta.Field, ::Meta.Bool, nodeidx, bufferidx, varbufferidx, variadicBufferCounts) =
+    nodeidx + 1, bufferidx + 2, varbufferidx
+
+function _step(
+    f::Meta.Field,
+    L::ViewTypes,
+    nodeidx,
+    bufferidx,
+    varbufferidx,
+    variadicBufferCounts,
+)
+    nvariadic = (variadicBufferCounts !== nothing) ? variadicBufferCounts[varbufferidx] : 0
+    nodeidx += 1
+    bufferidx += 2 + nvariadic
+    return nodeidx, bufferidx, varbufferidx + 1
+end
+
+function _step(
+    f::Meta.Field,
+    L::ListTypes,
+    nodeidx,
+    bufferidx,
+    varbufferidx,
+    variadicBufferCounts,
+)
+    bufferidx += 2
+    nodeidx += 1
+    if L isa Meta.Utf8 ||
+       L isa Meta.LargeUtf8 ||
+       L isa Meta.Binary ||
+       L isa Meta.LargeBinary
+        bufferidx += 1
+    else
+        nodeidx, bufferidx, varbufferidx =
+            _step(f.children[1], nodeidx, bufferidx, varbufferidx, variadicBufferCounts)
+    end
+    return nodeidx, bufferidx, varbufferidx
+end
+
+function _step(
+    f::Meta.Field,
+    L::Union{Meta.FixedSizeBinary,Meta.FixedSizeList},
+    nodeidx,
+    bufferidx,
+    varbufferidx,
+    variadicBufferCounts,
+)
+    bufferidx += 1
+    nodeidx += 1
+    if L isa Meta.FixedSizeBinary
+        bufferidx += 1
+    else
+        nodeidx, bufferidx, varbufferidx =
+            _step(f.children[1], nodeidx, bufferidx, varbufferidx, variadicBufferCounts)
+    end
+    return nodeidx, bufferidx, varbufferidx
+end
+
+function _step(
+    f::Meta.Field,
+    ::Meta.Map,
+    nodeidx,
+    bufferidx,
+    varbufferidx,
+    variadicBufferCounts,
+)
+    bufferidx += 2
+    nodeidx += 1
+    nodeidx, bufferidx, varbufferidx =
+        _step(f.children[1], nodeidx, bufferidx, varbufferidx, variadicBufferCounts)
+    return nodeidx, bufferidx, varbufferidx
+end
+
+function _step(
+    f::Meta.Field,
+    ::Meta.Struct,
+    nodeidx,
+    bufferidx,
+    varbufferidx,
+    variadicBufferCounts,
+)
+    bufferidx += 1
+    nodeidx += 1
+    for child in f.children
+        nodeidx, bufferidx, varbufferidx =
+            _step(child, nodeidx, bufferidx, varbufferidx, variadicBufferCounts)
+    end
+    return nodeidx, bufferidx, varbufferidx
+end
+
+function _step(
+    f::Meta.Field,
+    L::Meta.Union,
+    nodeidx,
+    bufferidx,
+    varbufferidx,
+    variadicBufferCounts,
+)
+    bufferidx += 1
+    if L.mode == Meta.UnionMode.Dense
+        bufferidx += 1
+    end
+    nodeidx += 1
+    for child in f.children
+        nodeidx, bufferidx, varbufferidx =
+            _step(child, nodeidx, bufferidx, varbufferidx, variadicBufferCounts)
+    end
+    return nodeidx, bufferidx, varbufferidx
+end
+
+_step(
+    ::Meta.Field,
+    ::Meta.Null,
+    nodeidx,
+    bufferidx,
+    varbufferidx,
+    variadicBufferCounts,
+) = nodeidx + 1, bufferidx, varbufferidx
